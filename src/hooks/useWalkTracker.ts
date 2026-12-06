@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  AppSettings,
   CompressionAction,
   Coordinate,
   WalkRecord,
@@ -10,8 +11,11 @@ import {
   appendCompressedCoordinate,
   calculatePathDistanceMeters,
   deleteWalkFromStorage,
+  loadSettings,
   loadWalkStorage,
+  saveSettings,
   saveWalkToRollingBuffer,
+  trimWalkStorageToLimit,
 } from '../utils/geo';
 import { SimulatedGpsWalker } from '../utils/simulator';
 
@@ -37,10 +41,15 @@ interface WakeLockSentinelLike {
 }
 
 export function useWalkTracker() {
-  const [storage, setStorage] = useState<WalkStorageState>(() => loadWalkStorage());
+  const [settings, setSettingsState] = useState<AppSettings>(() => loadSettings());
+  const [storage, setStorage] = useState<WalkStorageState>(() => {
+    const initialSettings = loadSettings();
+    return loadWalkStorage(initialSettings.maxSavedWalks);
+  });
   const [selectedWalkId, setSelectedWalkId] = useState<string | null>(() => {
-    const initial = loadWalkStorage();
-    return initial.walks[0]?.id ?? null;
+    const initialSettings = loadSettings();
+    const initialStorage = loadWalkStorage(initialSettings.maxSavedWalks);
+    return initialStorage.walks[0]?.id ?? null;
   });
   const [lastCompletedWalk, setLastCompletedWalk] = useState<WalkRecord | null>(null);
   const [overwroteNotice, setOverwroteNotice] = useState<string | null>(null);
@@ -77,6 +86,29 @@ export function useWalkTracker() {
   const captureIntervalRef = useRef<number | null>(null);
   const timerIntervalRef = useRef<number | null>(null);
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
+
+  const updateSettings = useCallback((patch: Partial<AppSettings>) => {
+    setSettingsState((prev) => {
+      const saved = saveSettings({ ...prev, ...patch });
+      if (saved.maxSavedWalks !== prev.maxSavedWalks) {
+        setStorage((prevStorage) => {
+          const trimmed = trimWalkStorageToLimit(
+            prevStorage,
+            saved.maxSavedWalks
+          );
+          if (trimmed.walks.length !== prevStorage.walks.length) {
+            setSelectedWalkId((currentId) =>
+              trimmed.walks.some((w) => w.id === currentId)
+                ? currentId
+                : trimmed.walks[0]?.id ?? null
+            );
+          }
+          return trimmed;
+        });
+      }
+      return saved;
+    });
+  }, []);
 
   const releaseWakeLock = useCallback(async () => {
     if (wakeLockRef.current) {
@@ -166,7 +198,7 @@ export function useWalkTracker() {
     let message = 'Unable to read GPS signal.';
     if (err.code === err.PERMISSION_DENIED) {
       message =
-        'Location permission denied. Allow GPS access in your browser settings, or enable Test GPS Mode to try a simulated walk.';
+        'Location permission denied. Allow GPS access in your browser settings, or enable Test GPS mode in Settings to try a simulated walk.';
     } else if (err.code === err.POSITION_UNAVAILABLE) {
       message = 'GPS position is currently unavailable. Move outdoors for a clearer sky view.';
     } else if (err.code === err.TIMEOUT) {
@@ -194,7 +226,6 @@ export function useWalkTracker() {
 
     setLastCompletedWalk(null);
     setOverwroteNotice(null);
-    setSelectedWalkId(null);
 
     setActive({
       isRecording: true,
@@ -213,7 +244,6 @@ export function useWalkTracker() {
 
     void requestWakeLock();
 
-    // 1-second UI clock ticker for smooth elapsed time & live speed display
     timerIntervalRef.current = window.setInterval(() => {
       if (!isRecordingRef.current || !startedAtRef.current) return;
       const elapsedMs = Date.now() - startedAtRef.current;
@@ -234,7 +264,6 @@ export function useWalkTracker() {
       );
       simulatorRef.current = walker;
 
-      // Capture first coordinate immediately, then every 2 seconds
       ingestCoordinate(walker.nextCoordinate(now), 'simulated');
       captureIntervalRef.current = window.setInterval(() => {
         if (!isRecordingRef.current || !simulatorRef.current) return;
@@ -252,12 +281,10 @@ export function useWalkTracker() {
       return;
     }
 
-    // Continuous high-accuracy watch feeds latestFixRef
     watchIdRef.current = navigator.geolocation.watchPosition(
       (pos) => {
         const coord = positionToCoordinate(pos);
         latestFixRef.current = coord;
-        // Record the very first GPS fix immediately on Start
         if (rawCountRef.current === 0) {
           ingestCoordinate(coord, 'gps');
         } else {
@@ -277,7 +304,6 @@ export function useWalkTracker() {
       }
     );
 
-    // Strict 2-second regular capture cadence
     captureIntervalRef.current = window.setInterval(() => {
       if (!isRecordingRef.current) return;
 
@@ -287,7 +313,6 @@ export function useWalkTracker() {
         return;
       }
 
-      // If watchPosition hasn't emitted a fresh timestamp yet, request a live fix
       if (!pollInFlightRef.current) {
         pollInFlightRef.current = true;
         navigator.geolocation.getCurrentPosition(
@@ -299,8 +324,6 @@ export function useWalkTracker() {
           },
           (err) => {
             pollInFlightRef.current = false;
-            // If we already have a recent fix, re-stamp at the 2-second mark
-            // unless permission was explicitly denied.
             if (err.code === err.PERMISSION_DENIED) {
               handleGeolocationError(err);
             } else if (latestFixRef.current) {
@@ -336,7 +359,6 @@ export function useWalkTracker() {
     const startedAt = startedAtRef.current ?? endedAt;
     const durationMs = Math.max(1000, endedAt - startedAt);
 
-    // Include any final unsampled GPS fix before stopping
     if (
       !simulatedModeRef.current &&
       latestFixRef.current &&
@@ -373,16 +395,20 @@ export function useWalkTracker() {
 
     if (finalCoordinates.length > 0) {
       const { nextState, savedWalk, overwroteWalkNumber } =
-        saveWalkToRollingBuffer(storage, {
-          startedAt,
-          endedAt,
-          durationMs,
-          distanceMeters,
-          averageSpeedMps,
-          rawPointCount: rawCountRef.current,
-          coordinates: finalCoordinates,
-          isSimulated: simulatedModeRef.current,
-        });
+        saveWalkToRollingBuffer(
+          storage,
+          {
+            startedAt,
+            endedAt,
+            durationMs,
+            distanceMeters,
+            averageSpeedMps,
+            rawPointCount: rawCountRef.current,
+            coordinates: finalCoordinates,
+            isSimulated: simulatedModeRef.current,
+          },
+          settings.maxSavedWalks
+        );
 
       setStorage(nextState);
       setLastCompletedWalk(savedWalk);
@@ -390,7 +416,7 @@ export function useWalkTracker() {
 
       if (overwroteWalkNumber !== undefined) {
         setOverwroteNotice(
-          `Rolling 7-walk limit reached: Walk #${savedWalk.walkNumber} replaced Walk #${overwroteWalkNumber} in Slot ${savedWalk.slot}.`
+          `Rolling limit (${settings.maxSavedWalks}) reached: Walk #${savedWalk.walkNumber} replaced oldest Walk #${overwroteWalkNumber}.`
         );
       }
     } else {
@@ -401,7 +427,7 @@ export function useWalkTracker() {
           'No GPS coordinates were captured before stopping. Wait for a GPS fix before ending the walk.',
       }));
     }
-  }, [cleanupTimersAndWatchers, storage]);
+  }, [cleanupTimersAndWatchers, settings.maxSavedWalks, storage]);
 
   const removeWalk = useCallback(
     (walkId: string) => {
@@ -423,14 +449,19 @@ export function useWalkTracker() {
     };
   }, [cleanupTimersAndWatchers]);
 
+  // Storage.walks is always ordered latest to oldest
+  const mostRecentWalk = storage.walks[0] ?? null;
   const selectedWalk =
-    storage.walks.find((w) => w.id === selectedWalkId) ?? null;
+    storage.walks.find((w) => w.id === selectedWalkId) ?? mostRecentWalk;
 
   return {
     active,
+    settings,
+    updateSettings,
     storage,
+    mostRecentWalk,
     selectedWalk,
-    selectedWalkId,
+    selectedWalkId: selectedWalk?.id ?? null,
     setSelectedWalkId,
     lastCompletedWalk,
     overwroteNotice,

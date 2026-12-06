@@ -9,7 +9,7 @@ import {
   Route,
   X,
 } from 'lucide-react';
-import type { Coordinate, WalkRecord } from '../types/walk';
+import type { WalkRecord } from '../types/walk';
 import {
   buildCoordinatesCsv,
   buildCoordinatesGpx,
@@ -24,21 +24,15 @@ interface ExportSheetProps {
   open: boolean;
   onClose: () => void;
   walk: WalkRecord | null;
-  activeCoordinates: Coordinate[];
 }
 
-export function ExportSheet({
-  open,
-  onClose,
-  walk,
-  activeCoordinates,
-}: ExportSheetProps) {
+export function ExportSheet({ open, onClose, walk }: ExportSheetProps) {
   const [copied, setCopied] = useState(false);
   const [lastDownloaded, setLastDownloaded] = useState<string | null>(null);
 
   const meta = useMemo(
-    () => buildWalkExportMeta(walk, activeCoordinates),
-    [walk, activeCoordinates]
+    () => buildWalkExportMeta(walk, []),
+    [walk]
   );
 
   const googleMapsUrl = useMemo(
@@ -46,7 +40,7 @@ export function ExportSheet({
     [meta.coordinates]
   );
 
-  const plainPreview = useMemo(
+  const plainCoordinateList = useMemo(
     () => buildPlainCoordinateList(meta.coordinates),
     [meta.coordinates]
   );
@@ -83,13 +77,12 @@ export function ExportSheet({
   const handleCopyCoordinates = async () => {
     if (!hasCoords) return;
     try {
-      await navigator.clipboard.writeText(plainPreview);
+      await navigator.clipboard.writeText(plainCoordinateList);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2200);
     } catch {
-      // Fallback copy via temporary textarea
       const el = document.createElement('textarea');
-      el.value = plainPreview;
+      el.value = plainCoordinateList;
       document.body.appendChild(el);
       el.select();
       document.execCommand('copy');
@@ -120,11 +113,11 @@ export function ExportSheet({
           <div>
             <h2
               id="export-sheet-title"
-              className="text-lg font-semibold text-[#11181C]"
+              className="font-display text-lg font-semibold text-[#11181C]"
             >
               Export Coordinates for Google Maps
             </h2>
-            <p className="text-xs text-[#55605B] mt-0.5">
+            <p className="text-xs text-[#55605B] mt-0.5 tabular-nums">
               {meta.title} · {meta.coordinates.length} compressed{' '}
               {meta.coordinates.length === 1 ? 'coordinate' : 'coordinates'}
             </p>
@@ -139,14 +132,13 @@ export function ExportSheet({
           </button>
         </div>
 
-        <div className="p-5 space-y-4 overflow-y-auto">
+        <div className="p-5 space-y-3.5 overflow-y-auto">
           {!hasCoords ? (
             <div className="py-8 text-center text-sm text-[#55605B]">
-              No coordinates recorded yet. Press Start to begin tracking a walk.
+              No coordinates available to export. Complete a walk by pressing Stop first.
             </div>
           ) : (
             <>
-              {/* Primary recommended export for Google My Maps */}
               <button
                 type="button"
                 onClick={handleDownloadKml}
@@ -166,7 +158,6 @@ export function ExportSheet({
                 <Download className="w-4 h-4 shrink-0" />
               </button>
 
-              {/* Secondary Google Maps / GPS formats */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <button
                   type="button"
@@ -230,21 +221,6 @@ export function ExportSheet({
                   Downloaded {lastDownloaded}
                 </p>
               )}
-
-              {/* Preview of latitude, longitude pairs */}
-              <div className="pt-2 border-t border-[#ECEEEB]">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-medium text-[#55605B]">
-                    Latitude, Longitude Preview
-                  </span>
-                  <span className="text-xs font-mono text-[#55605B] tabular-nums">
-                    {meta.coordinates.length} rows
-                  </span>
-                </div>
-                <pre className="bg-[#F7F7F5] border border-[#DDE1DC] rounded-xl p-3 text-xs font-mono text-[#1E2923] max-h-40 overflow-y-auto tabular-nums leading-relaxed">
-                  {plainPreview}
-                </pre>
-              </div>
             </>
           )}
         </div>

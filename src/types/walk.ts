@@ -10,10 +10,15 @@ export type DistanceUnit = 'mi' | 'km';
 
 export type CompressionAction = 'added' | 'overwritten';
 
+export interface AppSettings {
+  unit: DistanceUnit;
+  maxSavedWalks: number; // 1..99
+}
+
 export interface WalkRecord {
   id: string;
   walkNumber: number;
-  slot: number; // 1..7 rolling slot
+  slot: number;
   startedAt: number;
   endedAt: number;
   durationMs: number;

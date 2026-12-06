@@ -1,4 +1,5 @@
 import type {
+  AppSettings,
   CompressionAction,
   Coordinate,
   DistanceUnit,
@@ -6,10 +7,51 @@ import type {
   WalkStorageState,
 } from '../types/walk';
 
-export const MAX_SAVED_WALKS = 7;
+export const DEFAULT_MAX_SAVED_WALKS = 7;
+export const MIN_SAVED_WALKS = 1;
+export const MAX_ALLOWED_WALKS = 99;
 export const CAPTURE_INTERVAL_MS = 2000;
+
 const STORAGE_KEY = 'follow_me_rolling_walks_v1';
+const SETTINGS_KEY = 'follow_me_settings_v1';
 const EARTH_RADIUS_M = 6371000;
+
+export function clampMaxSavedWalks(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_MAX_SAVED_WALKS;
+  return Math.max(MIN_SAVED_WALKS, Math.min(MAX_ALLOWED_WALKS, Math.round(value)));
+}
+
+export function loadSettings(): AppSettings {
+  try {
+    const raw = window.localStorage.getItem(SETTINGS_KEY);
+    if (!raw) {
+      return { unit: 'mi', maxSavedWalks: DEFAULT_MAX_SAVED_WALKS };
+    }
+    const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    const unit: DistanceUnit = parsed.unit === 'km' ? 'km' : 'mi';
+    const maxSavedWalks = clampMaxSavedWalks(
+      typeof parsed.maxSavedWalks === 'number'
+        ? parsed.maxSavedWalks
+        : DEFAULT_MAX_SAVED_WALKS
+    );
+    return { unit, maxSavedWalks };
+  } catch {
+    return { unit: 'mi', maxSavedWalks: DEFAULT_MAX_SAVED_WALKS };
+  }
+}
+
+export function saveSettings(settings: AppSettings): AppSettings {
+  const sanitized: AppSettings = {
+    unit: settings.unit === 'km' ? 'km' : 'mi',
+    maxSavedWalks: clampMaxSavedWalks(settings.maxSavedWalks),
+  };
+  try {
+    window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(sanitized));
+  } catch {
+    // Ignore storage quota errors in restricted browsing contexts.
+  }
+  return sanitized;
+}
 
 function toRad(deg: number): number {
   return (deg * Math.PI) / 180;
@@ -76,7 +118,7 @@ export function angularDifferenceDegrees(b1: number, b2: number): number {
 
 /**
  * Perpendicular distance in meters from `point` to line segment `segStart -> segEnd`
- * using a local equirectangular tangent-plane projection (accurate at walking scales).
+ * using a local equirectangular tangent-plane projection.
  */
 export function perpendicularDistanceMeters(
   point: Coordinate,
@@ -120,8 +162,6 @@ export function isGenerallyStraightLine(
   const d23 = haversineDistanceMeters(second, third);
   const d13 = haversineDistanceMeters(first, third);
 
-  // If the walker is nearly stationary or took a sub-meter GPS jitter step,
-  // avoid adding redundant points unless they visibly reversed direction.
   if (d12 < 0.75 || d23 < 0.75) {
     return d13 + 0.5 >= d12;
   }
@@ -130,16 +170,12 @@ export function isGenerallyStraightLine(
   const bearing23 = initialBearingDegrees(second, third);
   const turnAngle = angularDifferenceDegrees(bearing12, bearing23);
 
-  // Never collapse a switchback or U-turn (> 90 deg change in heading).
   if (turnAngle > 90) {
     return false;
   }
 
   const crossTrack = perpendicularDistanceMeters(second, first, third);
 
-  // Generally straight if heading change is within angle tolerance, OR if the
-  // middle point deviates less than maxCrossTrackMeters off the direct line
-  // while continuing forward (<= 35 deg).
   return (
     turnAngle <= angleToleranceDeg ||
     (crossTrack <= maxCrossTrackMeters && turnAngle <= 35)
@@ -147,14 +183,7 @@ export function isGenerallyStraightLine(
 }
 
 /**
- * Rolling 3-point straight-line coordinate compression algorithm:
- * - While fewer than 2 coordinates are recorded, simply add the coordinate.
- * - Once 2 coordinates have been recorded, each incoming 3rd coordinate will:
- *     1. Overwrite the 2nd coordinate if (first, second, incoming) form a
- *        generally straight line (keeping the window anchor at `first`).
- *     2. Add the incoming coordinate otherwise, restarting the compression
- *        counter with the coordinate prior to the latest one added (which
- *        naturally becomes `coords[n - 2]` and `coords[n - 1]`).
+ * Rolling 3-point straight-line coordinate compression algorithm.
  */
 export function appendCompressedCoordinate(
   existing: Coordinate[],
@@ -185,47 +214,88 @@ export function appendCompressedCoordinate(
   };
 }
 
+function sortWalksLatestFirst(walks: WalkRecord[]): WalkRecord[] {
+  return [...walks].sort((a, b) => {
+    if (b.startedAt !== a.startedAt) return b.startedAt - a.startedAt;
+    return b.walkNumber - a.walkNumber;
+  });
+}
+
+function persistWalkStorage(state: WalkStorageState): void {
+  try {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota errors in restricted browsing contexts.
+  }
+}
+
 /**
- * Load rolling 7-walk history from localStorage.
+ * Load rolling walk history ordered latest to oldest.
  */
-export function loadWalkStorage(): WalkStorageState {
+export function loadWalkStorage(maxSavedWalks = DEFAULT_MAX_SAVED_WALKS): WalkStorageState {
+  const limit = clampMaxSavedWalks(maxSavedWalks);
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) {
       return { nextWalkNumber: 1, walks: [] };
     }
     const parsed = JSON.parse(raw) as Partial<WalkStorageState>;
-    const walks = Array.isArray(parsed.walks)
-      ? parsed.walks.slice(0, MAX_SAVED_WALKS)
+    const sorted = Array.isArray(parsed.walks)
+      ? sortWalksLatestFirst(parsed.walks).slice(0, limit)
       : [];
     const nextWalkNumber =
       typeof parsed.nextWalkNumber === 'number' && parsed.nextWalkNumber >= 1
         ? parsed.nextWalkNumber
-        : walks.length + 1;
+        : sorted.length + 1;
 
-    return { nextWalkNumber, walks };
+    return { nextWalkNumber, walks: sorted };
   } catch {
     return { nextWalkNumber: 1, walks: [] };
   }
 }
 
 /**
- * Save a completed walk into the 7-walk rolling ring buffer.
- * Walk #8 overwrites Walk #1 (Slot 1), Walk #9 overwrites Walk #2 (Slot 2), etc.
+ * Trim persisted walks when the user lowers the rolling dataset limit in Settings.
+ */
+export function trimWalkStorageToLimit(
+  currentState: WalkStorageState,
+  maxSavedWalks: number
+): WalkStorageState {
+  const limit = clampMaxSavedWalks(maxSavedWalks);
+  const sorted = sortWalksLatestFirst(currentState.walks);
+  if (sorted.length <= limit) {
+    return currentState;
+  }
+  const nextState: WalkStorageState = {
+    ...currentState,
+    walks: sorted.slice(0, limit),
+  };
+  persistWalkStorage(nextState);
+  return nextState;
+}
+
+/**
+ * Save a completed walk into the rolling dataset buffer (size 1..99).
+ * Keeps walks ordered latest to oldest; when full, overwrites the oldest walk.
  */
 export function saveWalkToRollingBuffer(
   currentState: WalkStorageState,
-  draft: Omit<WalkRecord, 'id' | 'walkNumber' | 'slot'>
+  draft: Omit<WalkRecord, 'id' | 'walkNumber' | 'slot'>,
+  maxSavedWalks: number
 ): {
   nextState: WalkStorageState;
   savedWalk: WalkRecord;
   overwroteWalkNumber?: number;
 } {
+  const limit = clampMaxSavedWalks(maxSavedWalks);
   const walkNumber = currentState.nextWalkNumber;
-  const slot = ((walkNumber - 1) % MAX_SAVED_WALKS) + 1;
+  const slot = ((walkNumber - 1) % limit) + 1;
 
-  const existingInSlot = currentState.walks.find((w) => w.slot === slot);
-  const overwroteWalkNumber = existingInSlot?.walkNumber;
+  const existingOrdered = sortWalksLatestFirst(currentState.walks);
+  const evictedWalk =
+    existingOrdered.length >= limit
+      ? existingOrdered[existingOrdered.length - 1]
+      : undefined;
 
   const savedWalk: WalkRecord = {
     ...draft,
@@ -234,21 +304,20 @@ export function saveWalkToRollingBuffer(
     slot,
   };
 
-  const remaining = currentState.walks.filter((w) => w.slot !== slot);
-  const walks = [savedWalk, ...remaining].slice(0, MAX_SAVED_WALKS);
+  const walks = [savedWalk, ...existingOrdered].slice(0, limit);
 
   const nextState: WalkStorageState = {
     nextWalkNumber: walkNumber + 1,
     walks,
   };
 
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
-  } catch {
-    // Ignore storage quota errors in restricted browsing contexts.
-  }
+  persistWalkStorage(nextState);
 
-  return { nextState, savedWalk, overwroteWalkNumber };
+  return {
+    nextState,
+    savedWalk,
+    overwroteWalkNumber: evictedWalk?.walkNumber,
+  };
 }
 
 export function deleteWalkFromStorage(
@@ -259,11 +328,7 @@ export function deleteWalkFromStorage(
     ...currentState,
     walks: currentState.walks.filter((w) => w.id !== walkId),
   };
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
-  } catch {
-    // Ignore storage errors.
-  }
+  persistWalkStorage(nextState);
   return nextState;
 }
 
